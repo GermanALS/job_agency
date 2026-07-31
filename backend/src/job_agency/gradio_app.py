@@ -1,0 +1,163 @@
+"""Gradio interface for exercising the career coach backend (JA-1).
+
+Talks to the FastAPI backend over HTTP; run `uv run job-agency` (or
+`uvicorn job_agency.main:app`) separately before launching this.
+"""
+
+import os
+import tempfile
+from pathlib import Path
+
+import gradio as gr
+import httpx
+
+from job_agency.config import MAX_REVIEW_PASSES, MAX_TURNS_PER_PASS, NEW_PROFILE_FILENAME
+
+BASE_URL = os.environ.get("JOB_AGENCY_API_URL", "http://localhost:8000")
+DOWNLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "job_agency_gradio_downloads"
+
+
+def _status_text(snapshot: dict) -> str:
+    return (
+        f"**Status:** {snapshot['status']} &nbsp;|&nbsp; "
+        f"**Review pass:** {snapshot['review_pass']}/{MAX_REVIEW_PASSES} &nbsp;|&nbsp; "
+        f"**Turn:** {snapshot['turn']}/{MAX_TURNS_PER_PASS}"
+    )
+
+
+def _assistant_message(snapshot: dict) -> str | None:
+    if snapshot.get("pending_question"):
+        return snapshot["pending_question"]
+    if snapshot.get("pending_revision"):
+        return (
+            f"Here's a proposed revision (pass {snapshot['review_pass']}): "
+            f"{snapshot['pending_summary']}\n\n"
+            "Reply **accept** to use it, or **keep** to keep the current version."
+        )
+    if snapshot.get("status") == "completed":
+        return "Your profile has been finalized. You can download new_profile.md now."
+    return None
+
+
+def _download_update(snapshot: dict):
+    if snapshot["status"] != "completed":
+        return gr.update(interactive=False, value=None)
+
+    session_id = snapshot["session_id"]
+    response = httpx.get(f"{BASE_URL}/coach/sessions/{session_id}/download", timeout=60)
+    response.raise_for_status()
+
+    DOWNLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    local_path = DOWNLOAD_CACHE_DIR / f"{session_id}-{NEW_PROFILE_FILENAME}"
+    local_path.write_bytes(response.content)
+    return gr.update(interactive=True, value=str(local_path))
+
+
+def _create_session(file_path: str) -> dict:
+    with open(file_path, "rb") as handle:
+        response = httpx.post(
+            f"{BASE_URL}/coach/sessions",
+            files={"file": (os.path.basename(file_path), handle, "text/markdown")},
+            timeout=120,
+        )
+    response.raise_for_status()
+    return response.json()
+
+
+def _reply(session_id: str, message: str) -> dict:
+    response = httpx.post(
+        f"{BASE_URL}/coach/sessions/{session_id}/reply",
+        json={"message": message},
+        timeout=120,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def on_load_file(file_path):
+    if not file_path:
+        return None, "", "**Status:** waiting for a profile", [], gr.update(
+            interactive=False, value=None
+        )
+
+    snapshot = _create_session(file_path)
+    history = []
+    message = _assistant_message(snapshot)
+    if message:
+        history.append({"role": "assistant", "content": message})
+
+    return (
+        snapshot["session_id"],
+        snapshot["current_profile"],
+        _status_text(snapshot),
+        history,
+        _download_update(snapshot),
+    )
+
+
+def on_send(message, session_id, history):
+    if not session_id or not message:
+        return gr.update(), history, gr.update(), gr.update(), gr.update()
+
+    history = history + [{"role": "user", "content": message}]
+    snapshot = _reply(session_id, message)
+
+    assistant_message = _assistant_message(snapshot)
+    if assistant_message:
+        history = history + [{"role": "assistant", "content": assistant_message}]
+
+    return (
+        "",
+        history,
+        snapshot["current_profile"],
+        _status_text(snapshot),
+        _download_update(snapshot),
+    )
+
+
+with gr.Blocks(title="Personal Career Coach") as demo:
+    session_id_state = gr.State(value=None)
+
+    with gr.Row():
+        with gr.Column(scale=1):
+            file_input = gr.File(label="Load original profile", file_types=[".md", ".txt"])
+            download_button = gr.DownloadButton(
+                label="Download new_profile.md", interactive=False
+            )
+            status_display = gr.Markdown("**Status:** waiting for a profile")
+        with gr.Column(scale=2):
+            profile_display = gr.Textbox(
+                label="Profile / updates", lines=25, interactive=False
+            )
+
+    chatbot = gr.Chatbot(label="Career coach", height=350)
+    with gr.Row():
+        message_input = gr.Textbox(
+            label="Your reply", placeholder="Answer the coach's question...", scale=4
+        )
+        send_button = gr.Button("Send", scale=1)
+
+    file_input.change(
+        on_load_file,
+        inputs=[file_input],
+        outputs=[session_id_state, profile_display, status_display, chatbot, download_button],
+    )
+
+    send_button.click(
+        on_send,
+        inputs=[message_input, session_id_state, chatbot],
+        outputs=[message_input, chatbot, profile_display, status_display, download_button],
+    )
+    message_input.submit(
+        on_send,
+        inputs=[message_input, session_id_state, chatbot],
+        outputs=[message_input, chatbot, profile_display, status_display, download_button],
+    )
+
+
+def main() -> None:
+    demo.launch()
+
+
+if __name__ == "__main__":
+    main()
