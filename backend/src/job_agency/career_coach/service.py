@@ -31,10 +31,8 @@ def _persist(session_id: str, snapshot: SessionSnapshot) -> None:
             conn,
             session_id,
             status=snapshot.status,
-            review_pass=snapshot.review_pass,
-            turn=snapshot.turn,
+            question_count=snapshot.question_count,
         )
-        documents_repo.add_document(conn, session_id, "draft", snapshot.current_profile)
         if snapshot.status == "completed" and snapshot.final_profile:
             documents_repo.add_document(conn, session_id, "final", snapshot.final_profile)
             session_dir = _session_dir(session_id)

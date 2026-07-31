@@ -37,12 +37,12 @@ def get_session(conn: sqlite3.Connection, session_id: str) -> sqlite3.Row | None
 
 
 def update_session(
-    conn: sqlite3.Connection, session_id: str, *, status: str, review_pass: int, turn: int
+    conn: sqlite3.Connection, session_id: str, *, status: str, question_count: int
 ) -> None:
     conn.execute(
-        "UPDATE sessions SET status = ?, review_pass = ?, turn = ?, "
+        "UPDATE sessions SET status = ?, question_count = ?, "
         "updated_at = datetime('now') WHERE id = ?",
-        (status, review_pass, turn, session_id),
+        (status, question_count, session_id),
     )
 
 

@@ -1,52 +1,90 @@
-review_profile_task:
+audit_profile_task:
   description: >
-    Review the following candidate profile and identify opportunity areas
-    where it falls short of resume best practices (e.g. vague achievements,
-    missing metrics, unclear titles, weak summary, formatting issues).
+    Audit the following candidate resume against best practices and produce
+    specific, actionable observations grouped into four categories.
 
     Candidate profile:
     ---
     {profile_markdown}
     ---
 
-    Conversation so far with the candidate (may be empty):
-    ---
-    {conversation_history}
-    ---
-
-    Decide whether you already have enough information to rewrite the
-    profile well. If important information is missing (e.g. quantifiable
-    results, target role, key skills), list specific questions to ask the
-    candidate instead of guessing.
+    Identify: up to 3 observations about format and layout (e.g. structure,
+    ordering, readability); up to 3 observations about the experience
+    summary (e.g. missing focus, weak positioning); up to 6 observations
+    about work experience (e.g. vague achievements, missing metrics,
+    unclear impact); and up to 6 observations about skills, knowledge, and
+    education (e.g. missing keywords, unclear proficiency, gaps).
   expected_output: >
     Respond with ONLY a single raw JSON object, no markdown, no code
     fences, no extra commentary, with exactly these fields:
-    "opportunity_areas" (array of strings), "missing_info_questions"
-    (array of strings, empty array if nothing is missing), and
-    "is_information_complete" (boolean, true if no more questions are
-    needed to proceed with a rewrite).
-  agent: career_coach
+    "format_observations" (array of up to 3 strings),
+    "summary_observations" (array of up to 3 strings),
+    "experience_observations" (array of up to 6 strings), and
+    "skills_observations" (array of up to 6 strings). Use empty arrays for
+    categories with nothing to report.
+  agent: career_auditor
 
-revise_profile_task:
+plan_frontend_turn_task:
   description: >
-    Rewrite the candidate profile below, applying resume best practices,
-    to maximize its success probability when going through recruiting
-    filters (ATS and human reviewers). Keep it truthful to the information
-    given; do not invent facts, metrics or experience.
+    You are conducting a short conversation with a candidate to confirm the
+    auditor's observations and gather what's needed to improve their
+    resume. You have a hard budget of {max_questions} questions for this
+    entire conversation, and you have already asked {questions_asked} of
+    them.
 
     Candidate profile:
     ---
     {profile_markdown}
     ---
 
-    Opportunity areas identified in the review:
+    Auditor's observations:
     ---
-    {opportunity_areas}
+    {audit_findings}
     ---
 
-    Additional information gathered from the candidate:
+    Conversation so far (questions you already asked and the candidate's
+    answers — never repeat a question that already appears here):
     ---
     {conversation_history}
+    ---
+
+    Decide whether asking one more question is worth it given the
+    remaining budget, or whether you already have enough to hand off to
+    the resume writer. Prioritize the highest-impact confirmations and
+    gaps; batch related points into a single question when that makes
+    better use of the budget rather than asking many small ones. If you
+    decide you're done, write a concise summary of the questions you
+    asked and the answers you received.
+  expected_output: >
+    Respond with ONLY a single raw JSON object, no markdown, no code
+    fences, no extra commentary, with exactly these fields: "done"
+    (boolean), "next_question" (string, the next question to ask the
+    candidate, omit or null when done is true), and "qa_summary" (string,
+    a summary of the questions asked and answers received, omit or null
+    unless done is true).
+  agent: career_frontend
+
+improve_profile_task:
+  description: >
+    Rewrite the candidate profile below into a concise, optimized resume
+    that highlights the candidate's best skills and achievements, applying
+    resume best practices to maximize its success probability when going
+    through recruiting filters (ATS and human reviewers). Keep it truthful
+    to the information given; do not invent facts, metrics, or experience.
+
+    Candidate profile:
+    ---
+    {profile_markdown}
+    ---
+
+    Auditor's observations:
+    ---
+    {audit_findings}
+    ---
+
+    Summary of the candidate's answers gathered during the conversation:
+    ---
+    {qa_summary}
     ---
   expected_output: >
     Respond with ONLY a single raw JSON object, no markdown, no code
@@ -54,4 +92,4 @@ revise_profile_task:
     "revised_profile_markdown" (string, the full revised profile in
     markdown) and "summary_of_changes" (string, a short human-readable
     summary of the changes made and why).
-  agent: career_coach
+  agent: career_improver
