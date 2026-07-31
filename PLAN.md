@@ -1,10 +1,12 @@
 # JA-1: Personal Career Coach — Implementation Plan & Status
 
-## Status: Done, PR not yet opened
+## Status: Merged to main, one production incident found and fixed post-merge
 
-Branch `JA-1-career-coach-agent` pushed to origin. `gh` CLI isn't available
-in this environment, so the PR itself needs to be opened manually at
-https://github.com/GermanALS/job_agency/pull/new/JA-1-career-coach-agent
+`JA-1-career-coach-agent` was merged directly into `main` via `git merge`
+(no GitHub PR was ever opened — `gh` CLI isn't available in this
+environment, and none was created manually before the merge was
+requested). Shortly after, real usage against a real résumé surfaced a
+generation-failure bug, root-caused and fixed — see below.
 
 ## Scope
 
@@ -149,3 +151,71 @@ environment available) and is worth confirming before relying on it.
   trusting them the way the Windows pair now has been verified.
 - PR needs to be opened manually (or `gh` installed) since this
   environment has no GitHub CLI/API access.
+
+## Post-merge incident: generation failure at pass 2 / turn 10
+
+**Symptom**: a real user session (a genuine, detailed résumé, not test
+data) got stuck at `status=in_progress, review_pass=2, turn=10` after an
+error, right at both hard caps simultaneously.
+
+**Root cause, confirmed by reproduction against the live API, not
+guessed**: `deepseek/deepseek-v4-flash` is a reasoning model — confirmed
+via `litellm.get_model_info`: `max_output_tokens=8192`,
+`supports_reasoning=True`. Its hidden chain-of-thought and its visible
+output share that one 8192-token budget. Reproducing the pass-2/turn-10
+`revise` call with the user's actual résumé and a realistic ~20-round
+conversation history showed reasoning alone consuming 55-65% of the
+budget (varies per call), leaving a thin and non-deterministic margin for
+the visible JSON output — which for the revise task has to contain an
+*entire rewritten résumé* as one JSON string field. On the user's actual
+call, it almost certainly got truncated mid-string.
+
+That failure was unrecoverable-looking because nothing in `crew.py`,
+`graph.py`, or `service.py` caught it: we deliberately parse the model's
+raw text ourselves (`parse_structured_output`) rather than using CrewAI's
+native structured outputs (which DeepSeek's API rejects — see above), so
+neither CrewAI nor LiteLLM retries a "successful call, unparseable JSON"
+outcome — that class of failure is entirely our own responsibility, and
+we weren't handling it.
+
+While I was cleaning up test artifacts before this incident, I deleted
+`backend/job_agency.db` without checking whether it held real session
+data — it did (this exact session). That destroyed the literal stack
+trace/checkpoint state, so the above was reconstructed and independently
+reproduced rather than read off a log. Worth being more careful about
+before deleting local dev databases going forward.
+
+**Fixes applied, in `career_coach/crew.py`, `career_coach/config/agents.yaml`,
+`main.py`, and `gradio_app.py`:**
+
+1. Set `reasoning_effort="none"` on the agent's `LLM` explicitly in
+   `crew.py` (not expressible via `agents.yaml` — that field lives on the
+   `LLM` object, not CrewAI's `Agent` config). Verified against the live
+   API: this roughly halves reasoning-token consumption on the same
+   reproduction case (4553 -> 2282 reasoning tokens) and leaves more room
+   for visible output, not less.
+2. `crew.py::_run` now retries up to 3 times on a JSON parse failure,
+   building a fresh `Task` per attempt (CrewAI tasks aren't meant to be
+   re-kicked-off). Raises a new `CoachGenerationError` if all attempts
+   fail. Verified with mocked `Crew.kickoff` (`test_crew.py`) that it
+   retries on failure and gives up after exactly 3 attempts.
+3. `CoachGenerationError` is now mapped to a `502` via a
+   `main.py` exception handler (same pattern as the existing
+   `SessionNotFoundError`/`ProfileNotReadyError` handlers), so the API
+   returns a clear error instead of a raw 500/stack trace.
+4. `gradio_app.py` now catches `httpx.HTTPStatusError` around the
+   session-create and reply calls and shows a friendly chat message
+   ("...please try again") instead of crashing the callback.
+5. Verified — not assumed — that a session isn't stranded even if all 3
+   retries fail: LangGraph checkpoints after every node that completes,
+   so the checkpoint right before the failing `revise_node` call survives
+   the exception. `test_graph.py::test_recovers_from_revise_failure_on_retry`
+   proves a subsequent call resumes and retries `revise_node` rather than
+   restarting the pass. Separately confirmed this also works through the
+   exact call `service.reply_to_session` makes
+   (`graph.invoke(Command(resume=...), ...)`) — meaning a user hitting
+   this can simply resend their last reply and the session picks back up
+   where it left off, with no special "retry" endpoint needed.
+
+All 18 unit tests and both live integration tests pass after these
+changes.

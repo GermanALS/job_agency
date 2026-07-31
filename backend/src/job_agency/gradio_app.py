@@ -39,13 +39,23 @@ def _assistant_message(snapshot: dict) -> str | None:
     return None
 
 
+def _error_detail(exc: httpx.HTTPStatusError) -> str:
+    try:
+        return exc.response.json().get("detail", "an unexpected error occurred")
+    except ValueError:
+        return "an unexpected error occurred"
+
+
 def _download_update(snapshot: dict):
     if snapshot["status"] != "completed":
         return gr.update(interactive=False, value=None)
 
     session_id = snapshot["session_id"]
-    response = httpx.get(f"{BASE_URL}/coach/sessions/{session_id}/download", timeout=60)
-    response.raise_for_status()
+    try:
+        response = httpx.get(f"{BASE_URL}/coach/sessions/{session_id}/download", timeout=60)
+        response.raise_for_status()
+    except httpx.HTTPError:
+        return gr.update(interactive=False, value=None)
 
     DOWNLOAD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     local_path = DOWNLOAD_CACHE_DIR / f"{session_id}-{NEW_PROFILE_FILENAME}"
@@ -80,7 +90,20 @@ def on_load_file(file_path):
             interactive=False, value=None
         )
 
-    snapshot = _create_session(file_path)
+    try:
+        snapshot = _create_session(file_path)
+    except httpx.HTTPStatusError as exc:
+        history = [
+            {
+                "role": "assistant",
+                "content": f"Failed to start a session: {_error_detail(exc)}. "
+                "Please try loading the file again.",
+            }
+        ]
+        return None, "", "**Status:** error starting session", history, gr.update(
+            interactive=False, value=None
+        )
+
     history = []
     message = _assistant_message(snapshot)
     if message:
@@ -100,7 +123,18 @@ def on_send(message, session_id, history):
         return gr.update(), history, gr.update(), gr.update(), gr.update()
 
     history = history + [{"role": "user", "content": message}]
-    snapshot = _reply(session_id, message)
+
+    try:
+        snapshot = _reply(session_id, message)
+    except httpx.HTTPStatusError as exc:
+        history = history + [
+            {
+                "role": "assistant",
+                "content": f"Something went wrong: {_error_detail(exc)}. "
+                "You can try sending your last reply again.",
+            }
+        ]
+        return "", history, gr.update(), gr.update(), gr.update()
 
     assistant_message = _assistant_message(snapshot)
     if assistant_message:

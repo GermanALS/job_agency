@@ -1,3 +1,6 @@
+# The LLM (model + reasoning_effort tuning) is set explicitly in crew.py
+# instead of here, since reasoning_effort isn't a field CrewAI's Agent
+# config supports through YAML.
 career_coach:
   role: >
     Personal Career coach
@@ -9,4 +12,3 @@ career_coach:
     the candidate and according your experience and the skills of the
     candidate, you will suggest improvements to the profile. You will
     transform a generic profile in a high value one.
-  llm: deepseek/deepseek-v4-flash

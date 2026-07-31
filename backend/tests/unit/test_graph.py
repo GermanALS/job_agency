@@ -1,3 +1,4 @@
+import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
@@ -112,3 +113,38 @@ def test_reject_keeps_current_profile():
     result = graph.invoke(Command(resume="keep"), config=config)
     assert result["status"] == "completed"
     assert result["final_profile"] == "ORIGINAL"
+
+
+def test_recovers_from_revise_failure_on_retry():
+    """A node exception (e.g. CoachGenerationError) must not strand a session.
+
+    LangGraph checkpoints after every node that completes, so the state
+    right before the failing revise_node call should still be there.
+    Re-invoking with no new input (nothing is paused at an interrupt, so
+    there's no resume value to give) should resume from that checkpoint and
+    retry revise_node rather than losing the session's progress.
+    """
+    call_count = {"n": 0}
+
+    def fake_review(profile, history):
+        return ProfileReview(
+            opportunity_areas=["a"], missing_info_questions=[], is_information_complete=True
+        )
+
+    def flaky_revise(profile, areas, history):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("simulated generation failure")
+        return ProfileRevision(
+            revised_profile_markdown=profile + "\n(revised)", summary_of_changes="ok"
+        )
+
+    graph = build_graph(review_fn=fake_review, revise_fn=flaky_revise, checkpointer=MemorySaver())
+    config = make_config("t5")
+
+    with pytest.raises(RuntimeError):
+        graph.invoke(create_initial_state("# Original"), config=config)
+
+    result = graph.invoke(None, config=config)
+    assert result["__interrupt__"][0].value["type"] == "confirm"
+    assert call_count["n"] == 2
