@@ -1,0 +1,57 @@
+review_profile_task:
+  description: >
+    Review the following candidate profile and identify opportunity areas
+    where it falls short of resume best practices (e.g. vague achievements,
+    missing metrics, unclear titles, weak summary, formatting issues).
+
+    Candidate profile:
+    ---
+    {profile_markdown}
+    ---
+
+    Conversation so far with the candidate (may be empty):
+    ---
+    {conversation_history}
+    ---
+
+    Decide whether you already have enough information to rewrite the
+    profile well. If important information is missing (e.g. quantifiable
+    results, target role, key skills), list specific questions to ask the
+    candidate instead of guessing.
+  expected_output: >
+    Respond with ONLY a single raw JSON object, no markdown, no code
+    fences, no extra commentary, with exactly these fields:
+    "opportunity_areas" (array of strings), "missing_info_questions"
+    (array of strings, empty array if nothing is missing), and
+    "is_information_complete" (boolean, true if no more questions are
+    needed to proceed with a rewrite).
+  agent: career_coach
+
+revise_profile_task:
+  description: >
+    Rewrite the candidate profile below, applying resume best practices,
+    to maximize its success probability when going through recruiting
+    filters (ATS and human reviewers). Keep it truthful to the information
+    given; do not invent facts, metrics or experience.
+
+    Candidate profile:
+    ---
+    {profile_markdown}
+    ---
+
+    Opportunity areas identified in the review:
+    ---
+    {opportunity_areas}
+    ---
+
+    Additional information gathered from the candidate:
+    ---
+    {conversation_history}
+    ---
+  expected_output: >
+    Respond with ONLY a single raw JSON object, no markdown, no code
+    fences, no extra commentary, with exactly these fields:
+    "revised_profile_markdown" (string, the full revised profile in
+    markdown) and "summary_of_changes" (string, a short human-readable
+    summary of the changes made and why).
+  agent: career_coach
