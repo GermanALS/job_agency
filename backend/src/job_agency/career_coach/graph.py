@@ -1,10 +1,11 @@
-"""LangGraph orchestration for the career coach refinement loop.
+"""LangGraph orchestration for the three-agent career coaching pipeline.
 
-Implements the loop described in JA-1: review the profile, ask the
-candidate for missing information (up to MAX_TURNS_PER_PASS turns per
-review pass), revise the profile, let the candidate accept the changes or
-keep the current version, and repeat for up to MAX_REVIEW_PASSES full
-passes before finalizing.
+Implements the flow described in JA-2: ask the candidate whether they want
+their resume improved; if not, finalize it unchanged. If so, audit the
+profile once, then let the frontend agent hold a conversation of up to
+MAX_FRONTEND_QUESTIONS turns (deciding each turn whether another question
+is worth asking), then hand off to the improver agent once to produce the
+final resume.
 """
 
 import sqlite3
@@ -17,26 +18,29 @@ from langgraph.types import interrupt
 
 from job_agency import config
 from job_agency.career_coach import crew
-from job_agency.career_coach.schemas import ProfileReview, ProfileRevision
+from job_agency.career_coach.schemas import AuditFindings, FrontendTurn, ImprovedProfile
 from job_agency.career_coach.state import ChatTurn, CoachState
-from job_agency.config import MAX_REVIEW_PASSES, MAX_TURNS_PER_PASS
+from job_agency.config import MAX_FRONTEND_QUESTIONS
 
-ReviewFn = Callable[[str, str], ProfileReview]
-ReviseFn = Callable[[str, list[str], str], ProfileRevision]
+AuditFn = Callable[[str], AuditFindings]
+FrontendFn = Callable[[str, AuditFindings, str, int, int], FrontendTurn]
+ImproveFn = Callable[[str, AuditFindings, str], ImprovedProfile]
+
+GATE_QUESTION = "Do you want to improve your resume?"
 
 
 def create_initial_state(original_profile: str) -> CoachState:
     return {
         "original_profile": original_profile,
-        "current_profile": original_profile,
+        "wants_improvement": False,
+        "format_observations": [],
+        "summary_observations": [],
+        "experience_observations": [],
+        "skills_observations": [],
         "conversation": [],
-        "review_pass": 1,
-        "turn": 0,
-        "opportunity_areas": [],
-        "pending_questions": [],
-        "is_information_complete": False,
-        "pending_revision": "",
-        "pending_summary": "",
+        "question_count": 0,
+        "pending_question": "",
+        "qa_summary": "",
         "status": "in_progress",
         "final_profile": "",
     }
@@ -46,108 +50,94 @@ def _format_conversation(conversation: list[ChatTurn]) -> str:
     return "\n".join(f"{turn['role']}: {turn['content']}" for turn in conversation)
 
 
+def _audit_from_state(state: CoachState) -> AuditFindings:
+    return AuditFindings(
+        format_observations=state["format_observations"],
+        summary_observations=state["summary_observations"],
+        experience_observations=state["experience_observations"],
+        skills_observations=state["skills_observations"],
+    )
+
+
 def build_graph(
-    review_fn: ReviewFn = crew.review_profile,
-    revise_fn: ReviseFn = crew.revise_profile,
+    audit_fn: AuditFn = crew.audit_profile,
+    frontend_fn: FrontendFn = crew.next_frontend_turn,
+    improve_fn: ImproveFn = crew.improve_profile,
     checkpointer=None,
 ) -> CompiledStateGraph:
-    def review_node(state: CoachState) -> dict:
-        review = review_fn(
-            state["current_profile"], _format_conversation(state["conversation"])
-        )
+    def gate_node(state: CoachState) -> dict:
+        answer = interrupt({"type": "gate", "question": GATE_QUESTION})
+        declined = (answer or "").strip().lower().startswith(("no", "n"))
+        return {"wants_improvement": not declined}
+
+    def route_after_gate(state: CoachState) -> str:
+        return "audit" if state["wants_improvement"] else "finalize_unchanged"
+
+    def audit_node(state: CoachState) -> dict:
+        findings = audit_fn(state["original_profile"])
         return {
-            "opportunity_areas": review.opportunity_areas,
-            "pending_questions": review.missing_info_questions,
-            "is_information_complete": review.is_information_complete,
+            "format_observations": findings.format_observations,
+            "summary_observations": findings.summary_observations,
+            "experience_observations": findings.experience_observations,
+            "skills_observations": findings.skills_observations,
         }
 
-    def route_after_review(state: CoachState) -> str:
-        if state["is_information_complete"]:
-            return "revise"
-        if state["turn"] >= MAX_TURNS_PER_PASS:
-            return "revise"
-        if not state["pending_questions"]:
-            return "revise"
+    def frontend_node(state: CoachState) -> dict:
+        turn = frontend_fn(
+            state["original_profile"],
+            _audit_from_state(state),
+            _format_conversation(state["conversation"]),
+            state["question_count"],
+            MAX_FRONTEND_QUESTIONS,
+        )
+        if turn.done or not turn.next_question:
+            return {"qa_summary": turn.qa_summary or _format_conversation(state["conversation"])}
+        return {"pending_question": turn.next_question}
+
+    def route_after_frontend(state: CoachState) -> str:
+        if state["question_count"] >= MAX_FRONTEND_QUESTIONS or state["qa_summary"]:
+            return "improve"
         return "ask_user"
 
     def ask_user_node(state: CoachState) -> dict:
-        question = state["pending_questions"][0]
+        question = state["pending_question"]
         answer = interrupt({"type": "question", "question": question})
         conversation = state["conversation"] + [
             {"role": "assistant", "content": question},
             {"role": "user", "content": answer},
         ]
-        return {"conversation": conversation, "turn": state["turn"] + 1}
+        return {"conversation": conversation, "question_count": state["question_count"] + 1}
 
-    def revise_node(state: CoachState) -> dict:
-        revision = revise_fn(
-            state["current_profile"],
-            state["opportunity_areas"],
-            _format_conversation(state["conversation"]),
-        )
+    def improve_node(state: CoachState) -> dict:
+        qa_summary = state["qa_summary"] or _format_conversation(state["conversation"])
+        revision = improve_fn(state["original_profile"], _audit_from_state(state), qa_summary)
         return {
-            "pending_revision": revision.revised_profile_markdown,
-            "pending_summary": revision.summary_of_changes,
+            "final_profile": revision.revised_profile_markdown,
+            "status": "completed",
         }
 
-    def confirm_node(state: CoachState) -> dict:
-        decision = interrupt(
-            {
-                "type": "confirm",
-                "revised_profile": state["pending_revision"],
-                "summary": state["pending_summary"],
-            }
-        )
-        decision_text = (decision or "").strip().lower()
-        rejected = decision_text.startswith(("keep", "reject", "no"))
-        current_profile = (
-            state["current_profile"] if rejected else state["pending_revision"]
-        )
-        conversation = state["conversation"] + [
-            {
-                "role": "assistant",
-                "content": (
-                    f"Proposed revision (pass {state['review_pass']}): "
-                    f"{state['pending_summary']}"
-                ),
-            },
-            {"role": "user", "content": decision},
-        ]
-        return {
-            "current_profile": current_profile,
-            "conversation": conversation,
-            "review_pass": state["review_pass"] + 1,
-            "turn": 0,
-            "opportunity_areas": [],
-            "pending_questions": [],
-            "is_information_complete": False,
-        }
-
-    def route_after_confirm(state: CoachState) -> str:
-        if state["review_pass"] > MAX_REVIEW_PASSES:
-            return "finalize"
-        return "review"
-
-    def finalize_node(state: CoachState) -> dict:
-        return {"status": "completed", "final_profile": state["current_profile"]}
+    def finalize_unchanged_node(state: CoachState) -> dict:
+        return {"final_profile": state["original_profile"], "status": "completed"}
 
     graph = StateGraph(CoachState)
-    graph.add_node("review", review_node)
+    graph.add_node("gate", gate_node)
+    graph.add_node("audit", audit_node)
+    graph.add_node("frontend", frontend_node)
     graph.add_node("ask_user", ask_user_node)
-    graph.add_node("revise", revise_node)
-    graph.add_node("confirm", confirm_node)
-    graph.add_node("finalize", finalize_node)
+    graph.add_node("improve", improve_node)
+    graph.add_node("finalize_unchanged", finalize_unchanged_node)
 
-    graph.add_edge(START, "review")
+    graph.add_edge(START, "gate")
     graph.add_conditional_edges(
-        "review", route_after_review, {"ask_user": "ask_user", "revise": "revise"}
+        "gate", route_after_gate, {"audit": "audit", "finalize_unchanged": "finalize_unchanged"}
     )
-    graph.add_edge("ask_user", "review")
-    graph.add_edge("revise", "confirm")
+    graph.add_edge("audit", "frontend")
     graph.add_conditional_edges(
-        "confirm", route_after_confirm, {"review": "review", "finalize": "finalize"}
+        "frontend", route_after_frontend, {"ask_user": "ask_user", "improve": "improve"}
     )
-    graph.add_edge("finalize", END)
+    graph.add_edge("ask_user", "frontend")
+    graph.add_edge("improve", END)
+    graph.add_edge("finalize_unchanged", END)
 
     return graph.compile(checkpointer=checkpointer)
 

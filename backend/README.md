@@ -1,9 +1,12 @@
 # job-agency backend
 
 FastAPI backend for the job agency SaaS. Currently implements the
-Personal Career Coach feature (JA-1): a CrewAI agent reviews and revises a
-candidate's resume, orchestrated by a LangGraph loop with human-in-the-loop
-question/confirm steps, capped at 2 review passes x 10 refinement turns each.
+Personal Career Coach feature (JA-1, split into three agents in JA-2): the
+candidate is first asked whether they want their resume improved; if so, a
+Personal Career Auditor CrewAI agent reviews the resume, a Personal Career
+Frontend agent holds a human-in-the-loop conversation (capped at 30
+questions) to confirm findings and fill gaps, and a Personal Career
+Improver agent produces the final resume. Orchestrated by LangGraph.
 
 ## Run
 

@@ -219,3 +219,141 @@ before deleting local dev databases going forward.
 
 All 18 unit tests and both live integration tests pass after these
 changes.
+
+# JA-2: Split into three agents — Implementation Plan & Status
+
+## Status: Implemented, all tests passing, PR pending
+
+## Scope
+
+Refactor of the JA-1 backend only (`backend/career_coach/`). Same
+directory/module layout, API prefix (`/coach`), DB tables, and Gradio app —
+only the internal agent/graph structure changed, per the ticket's request to
+split the single "Personal Career coach" agent into three specialized ones
+for better performance.
+
+## What changed
+
+- **CrewAI**: replaced the single `career_coach` agent/two-task setup
+  (`review_profile_task`, `revise_profile_task`) with three agents, one
+  task each, configured via the same `agents.yaml`/`tasks.yaml` pattern:
+  - **Personal Career Auditor** (`audit_profile_task`) — audits the
+    resume once and returns up to 3 format, 3 summary, 6 experience, and
+    6 skills/knowledge/education observations as structured JSON
+    (`AuditFindings`).
+  - **Personal Career Frontend** (`plan_frontend_turn_task`) — holds the
+    candidate conversation. On each turn it receives the audit findings
+    and the full conversation so far (so it never repeats a question —
+    that's the "memory" the ticket asks for, scoped to the current
+    session) and decides whether to ask one more question or stop,
+    capped at `MAX_FRONTEND_QUESTIONS = 30` total. When it stops, it also
+    returns a summary of the Q&A, which doubles as the ticket's required
+    "output containing a summary of the questions asked and responses
+    received" — no separate summarization task needed.
+  - **Personal Career Improver** (`improve_profile_task`) — runs once,
+    combining the original profile, the auditor's findings, and the
+    Q&A summary into the final resume (`ImprovedProfile`).
+- **LangGraph**: `career_coach/graph.py` is now a linear flow instead of
+  JA-1's 2-pass x 10-turn iterative loop: `gate` (hardcoded
+  human-in-the-loop question, not LLM-generated: *"Do you want to improve
+  your resume?"*) → if declined, `finalize_unchanged` (no agents run at
+  all) → if accepted, `audit` (once) → `frontend` ⇄ `ask_user` loop (up
+  to 30 turns, LLM decides each turn whether to continue) → `improve`
+  (once) → done. There is no final accept/keep confirmation step after
+  the Improver runs — confirming the auditor's findings happens earlier,
+  as part of the Frontend agent's questions.
+- **Config**: `MAX_REVIEW_PASSES`/`MAX_TURNS_PER_PASS` replaced by a
+  single `MAX_FRONTEND_QUESTIONS = 30`.
+- **DB schema**: `sessions.review_pass`/`sessions.turn` replaced by
+  `sessions.question_count`. `documents.kind` CHECK constraint narrowed
+  from `('original', 'draft', 'final')` to `('original', 'final')` — the
+  `draft` kind existed to log the profile as it changed across review
+  passes; since the new flow doesn't revise the profile until the single
+  final `improve` step, there's nothing to log until it's final.
+- **Decline path**: answering "no" to the gate question skips all three
+  agents and finalizes the session immediately with the original content
+  unchanged, still written to `resources/<session_id>/new_profile.md` (as
+  well as `original_profile.md`, kept from JA-1 for the audit trail) so
+  the download endpoint behaves the same regardless of path taken.
+- **API/Gradio**: `SessionSnapshot` dropped `review_pass`/`turn`/
+  `pending_revision`/`pending_summary`, added `question_count`;
+  `pending_question` now covers both the gate question and the frontend
+  agent's questions. Routes (`POST /coach/sessions`, `POST .../reply`,
+  `GET .../{id}`, `GET .../download`) are unchanged in shape. Gradio's
+  status bar now shows questions-asked-of-30 instead of pass/turn, and
+  the accept/keep messaging was removed since there's no confirm step.
+- **Tests**: all affected unit tests rewritten against the new flow
+  (`test_crew.py`, `test_graph.py`, `test_schemas.py`,
+  `test_routes_coach.py`, `test_documents_repo.py`) plus the live
+  integration test, following the same fake-function-injection and
+  live-API-smoke-test patterns already established in JA-1. 19 unit
+  tests and 2 live integration tests pass.
+
+## Process followed
+
+Read the JA-2 Jira ticket, explored the JA-1 codebase directly (all
+`career_coach/` modules, routes, DB layer, Gradio app, and existing
+tests) rather than delegating to sub-agents, since the surface area was
+already well understood from having documented JA-1 above. Asked
+clarifying questions on the five points the ticket left ambiguous
+(pipeline shape, question-memory scope, confirmation style, the
+decline-to-improve path, and whether to keep a final accept/keep step)
+before designing, got them all confirmed, then implemented incrementally
+(schemas → agents/tasks config → crew → state → graph → snapshot →
+service/DB → Gradio → tests), verifying imports and running the unit
+suite after each layer. Ran both live integration tests against the real
+DeepSeek API to confirm the new three-agent pipeline actually completes
+end-to-end, not just against mocks.
+
+## Code review findings
+
+Ran three parallel reviews (correctness, simplicity/DRY, ticket-coverage/
+conventions) before opening the PR. Ticket-coverage/conventions came back
+clean. The other two surfaced:
+
+1. **Theorized correctness bug, investigated and disproven.** The
+   correctness reviewer traced LangGraph's internal source and argued that
+   `service.reply_to_session`'s unconditional `Command(resume=message)`
+   could, if a node between two interrupts (e.g. `frontend_node`'s LLM
+   call) fails and the client resends the same message, silently
+   misattribute that stale message to the *next* question instead of
+   pausing for it — corrupting the conversation. This is architecturally
+   plausible (the same class of failure as the pass-2/turn-10 incident
+   above) and worth taking seriously, so before trusting the trace it was
+   reproduced directly: three standalone scripts drove the real, installed
+   `langgraph` package through the exact failure sequence (single failure,
+   and repeated consecutive failures with the same resume value). In every
+   case the retry resumed cleanly — the stale resume value was discarded,
+   not misattributed, and the conversation stayed uncorrupted. A regression
+   test (`test_retry_after_node_failure_does_not_corrupt_next_question` in
+   `test_routes_coach.py`) captures this scenario and passes against the
+   unmodified code. No fix was applied, per this project's "prove root
+   cause before fixing" rule — the theorized bug does not reproduce against
+   the version of `langgraph` actually in use.
+2. **Simplification suggestion tried and reverted.** The simplicity
+   reviewer correctly pointed out that flattening `AuditFindings` into 4
+   parallel `CoachState` list fields (rather than storing the model
+   directly) was a needless decompose/recompose round trip. Applying it
+   (`CoachState.audit: AuditFindings` instead of 4 lists) caused 2 of 19
+   unit tests to fail deterministically and repeatably whenever the full
+   suite ran together (though each passed standalone) — isolated by
+   toggling only `state.py`/`graph.py` between the two designs and running
+   the suite 3x each way (19/19 clean vs. 2 failures every time). The
+   failure is a Windows `PermissionError` unlinking a just-created SQLite
+   tmp file during `TestClient` app-startup `init_db()`, which is not
+   evidently connected to the pydantic-vs-list state shape and wasn't
+   root-caused within reasonable time (leading hypothesis: pydantic
+   validation overhead shifts per-test wall-clock timing enough to change
+   how a Windows Defender/indexer race lands). Rather than ship a
+   simplification with an unexplained, reproducible side effect, the
+   4-list `CoachState` shape (with a small `_audit_from_state` recompose
+   helper in `graph.py`) was kept.
+3. **Applied: deduplicated `reset_default_graph` test fixture.** Was
+   defined identically in `test_routes_coach.py` and
+   `test_career_coach_live.py`; moved to `tests/conftest.py` as an
+   autouse fixture (works via pytest's native fixture-injection, unlike
+   the `EMPTY_AUDIT` constant duplication the same review flagged — that
+   one was left in place, since `tests/` has no `__init__.py` and isn't an
+   importable package, so a plain `from tests.conftest import EMPTY_AUDIT`
+   fails at collection; not worth adding package structure for 4 duplicated
+   lines).

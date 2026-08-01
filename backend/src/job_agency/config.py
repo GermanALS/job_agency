@@ -12,7 +12,6 @@ DB_PATH = BACKEND_DIR / "job_agency.db"
 
 NEW_PROFILE_FILENAME = "new_profile.md"
 
-MAX_REVIEW_PASSES = 2
-MAX_TURNS_PER_PASS = 10
+MAX_FRONTEND_QUESTIONS = 30
 
 load_dotenv(REPO_ROOT / ".env")

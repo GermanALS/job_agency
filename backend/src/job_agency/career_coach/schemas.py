@@ -28,21 +28,38 @@ def parse_structured_output(raw_text: str, model: type[ModelT]) -> ModelT:
     return model.model_validate(json.loads(json_text))
 
 
-class ProfileReview(BaseModel):
-    opportunity_areas: list[str] = Field(
-        description="Specific weaknesses or improvable areas found in the profile."
+class AuditFindings(BaseModel):
+    format_observations: list[str] = Field(
+        description="Up to 3 observations about the resume's format and layout."
     )
-    missing_info_questions: list[str] = Field(
-        description="Specific questions to ask the candidate to fill missing "
-        "information needed to improve the profile. Empty if nothing is missing."
+    summary_observations: list[str] = Field(
+        description="Up to 3 observations about the candidate's experience summary."
     )
-    is_information_complete: bool = Field(
-        description="True if there is enough information to rewrite the profile "
-        "without asking the candidate anything else."
+    experience_observations: list[str] = Field(
+        description="Up to 6 observations about the candidate's work experience."
+    )
+    skills_observations: list[str] = Field(
+        description="Up to 6 observations about the candidate's skills, "
+        "knowledge, and education."
     )
 
 
-class ProfileRevision(BaseModel):
+class FrontendTurn(BaseModel):
+    done: bool = Field(
+        description="True if there is nothing more useful to ask the candidate."
+    )
+    next_question: str | None = Field(
+        default=None,
+        description="The next question to ask the candidate. Omit when done is true.",
+    )
+    qa_summary: str | None = Field(
+        default=None,
+        description="A summary of the questions asked and the answers received so "
+        "far in this conversation. Required when done is true, omit otherwise.",
+    )
+
+
+class ImprovedProfile(BaseModel):
     revised_profile_markdown: str = Field(
         description="The full candidate profile, rewritten in markdown, "
         "applying resume best practices."

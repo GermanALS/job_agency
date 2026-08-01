@@ -11,7 +11,7 @@ from pathlib import Path
 import gradio as gr
 import httpx
 
-from job_agency.config import MAX_REVIEW_PASSES, MAX_TURNS_PER_PASS, NEW_PROFILE_FILENAME
+from job_agency.config import MAX_FRONTEND_QUESTIONS, NEW_PROFILE_FILENAME
 
 BASE_URL = os.environ.get("JOB_AGENCY_API_URL", "http://localhost:8000")
 DOWNLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "job_agency_gradio_downloads"
@@ -20,20 +20,13 @@ DOWNLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "job_agency_gradio_downloads"
 def _status_text(snapshot: dict) -> str:
     return (
         f"**Status:** {snapshot['status']} &nbsp;|&nbsp; "
-        f"**Review pass:** {snapshot['review_pass']}/{MAX_REVIEW_PASSES} &nbsp;|&nbsp; "
-        f"**Turn:** {snapshot['turn']}/{MAX_TURNS_PER_PASS}"
+        f"**Questions asked:** {snapshot['question_count']}/{MAX_FRONTEND_QUESTIONS}"
     )
 
 
 def _assistant_message(snapshot: dict) -> str | None:
     if snapshot.get("pending_question"):
         return snapshot["pending_question"]
-    if snapshot.get("pending_revision"):
-        return (
-            f"Here's a proposed revision (pass {snapshot['review_pass']}): "
-            f"{snapshot['pending_summary']}\n\n"
-            "Reply **accept** to use it, or **keep** to keep the current version."
-        )
     if snapshot.get("status") == "completed":
         return "Your profile has been finalized. You can download new_profile.md now."
     return None
@@ -75,10 +68,15 @@ def _create_session(file_path: str) -> dict:
 
 
 def _reply(session_id: str, message: str) -> dict:
+    # A single reply can trigger more than one sequential CrewAI/DeepSeek call
+    # (e.g. the frontend agent's "done?" decision followed by the improver
+    # generating the full resume), each retried up to 3x internally on a
+    # JSON-parse failure (see crew.py's _run). 300s gives that chain enough
+    # room instead of the client giving up while the server is still working.
     response = httpx.post(
         f"{BASE_URL}/coach/sessions/{session_id}/reply",
         json={"message": message},
-        timeout=120,
+        timeout=300,
     )
     response.raise_for_status()
     return response.json()
