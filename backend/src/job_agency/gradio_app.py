@@ -68,10 +68,15 @@ def _create_session(file_path: str) -> dict:
 
 
 def _reply(session_id: str, message: str) -> dict:
+    # A single reply can trigger more than one sequential CrewAI/DeepSeek call
+    # (e.g. the frontend agent's "done?" decision followed by the improver
+    # generating the full resume), each retried up to 3x internally on a
+    # JSON-parse failure (see crew.py's _run). 300s gives that chain enough
+    # room instead of the client giving up while the server is still working.
     response = httpx.post(
         f"{BASE_URL}/coach/sessions/{session_id}/reply",
         json={"message": message},
-        timeout=120,
+        timeout=300,
     )
     response.raise_for_status()
     return response.json()
